@@ -106,6 +106,39 @@ fn run_cmd(name: &str, program: &str, args: &[&str], dry_run: bool) -> bool {
     }
 }
 
+/// Fixed root wrappers installed by this deployment. When present, the updater
+/// calls them instead of `sudo apt` / `sudo snap`, so a sudoers grant can pin a
+/// bare program path: sudo-rs rejects argument patterns, and `apt -o …` in a
+/// grant would also allow `-o APT::Update::Pre-Invoke::=…` (root-equivalent).
+const WRAP_APT_UPDATE: &str = "/usr/local/sbin/dsh-apt-update";
+const WRAP_APT_UPGRADE: &str = "/usr/local/sbin/dsh-apt-upgrade";
+const WRAP_APT_AUTOREMOVE: &str = "/usr/local/sbin/dsh-apt-autoremove";
+const WRAP_SNAP_REFRESH: &str = "/usr/local/sbin/dsh-snap-refresh";
+
+/// True when a wrapper from [`WRAP_APT_UPDATE`] and friends is installed.
+fn has_root_wrapper(path: &str) -> bool {
+    std::path::Path::new(path).is_file()
+}
+
+/// Arguments for a privileged command: the wrapper when installed, otherwise
+/// the direct command line.
+fn privileged_args(wrapper: &'static str, direct: &[&'static str]) -> Vec<&'static str> {
+    if has_root_wrapper(wrapper) {
+        vec![wrapper]
+    } else {
+        direct.to_vec()
+    }
+}
+
+/// How the snap refresh command is spelled in logs.
+fn snap_refresh_label() -> &'static str {
+    if has_root_wrapper(WRAP_SNAP_REFRESH) {
+        WRAP_SNAP_REFRESH
+    } else {
+        "snap refresh"
+    }
+}
+
 /// Runs a command and captures its output for a parallel lane.
 fn run_cmd_captured(
     name: &str,
@@ -384,31 +417,25 @@ fn update_apt_into(dry_run: bool, logs: &mut Vec<String>) -> bool {
     }
 
     logs.push("[INFO] Running apt update & upgrade...".to_string());
-    let apt_success = run_cmd_captured(
-        "Apt Update",
-        "sudo",
+    let update_args = privileged_args(
+        WRAP_APT_UPDATE,
         &["apt", "-o", "DPkg::Lock::Timeout=600", "update"],
-        dry_run,
-        logs,
     );
+    let apt_success = run_cmd_captured("Apt Update", "sudo", &update_args, dry_run, logs);
     if !apt_success {
         return false;
     }
 
-    let upgrade_ok = run_cmd_captured(
-        "Apt Upgrade",
-        "sudo",
+    let upgrade_args = privileged_args(
+        WRAP_APT_UPGRADE,
         &["apt", "-o", "DPkg::Lock::Timeout=600", "upgrade", "-y"],
-        dry_run,
-        logs,
     );
-    let autoremove_ok = run_cmd_captured(
-        "Apt Autoremove",
-        "sudo",
+    let upgrade_ok = run_cmd_captured("Apt Upgrade", "sudo", &upgrade_args, dry_run, logs);
+    let autoremove_args = privileged_args(
+        WRAP_APT_AUTOREMOVE,
         &["apt", "-o", "DPkg::Lock::Timeout=600", "autoremove", "-y"],
-        dry_run,
-        logs,
     );
+    let autoremove_ok = run_cmd_captured("Apt Autoremove", "sudo", &autoremove_args, dry_run, logs);
     upgrade_ok && autoremove_ok
 }
 
@@ -483,7 +510,8 @@ fn update_snaps_into(dry_run: bool, logs: &mut Vec<String>) -> bool {
                 "[WARN] Could not query pending snap refreshes; falling back to global refresh."
                     .to_string(),
             );
-            return run_cmd_captured("Snap Refresh", "sudo", &["snap", "refresh"], dry_run, logs);
+            let global_args = privileged_args(WRAP_SNAP_REFRESH, &["snap", "refresh"]);
+            return run_cmd_captured("Snap Refresh", "sudo", &global_args, dry_run, logs);
         }
     };
 
@@ -500,7 +528,8 @@ fn update_snaps_into(dry_run: bool, logs: &mut Vec<String>) -> bool {
     if dry_run {
         for name in &pending {
             logs.push(format!(
-                "[DRY-RUN] Would execute: sudo snap refresh {}",
+                "[DRY-RUN] Would execute: sudo {} {}",
+                snap_refresh_label(),
                 name
             ));
         }
@@ -514,8 +543,10 @@ fn update_snaps_into(dry_run: bool, logs: &mut Vec<String>) -> bool {
 
     for name in &pending {
         logs.push(format!(
-            "[INFO] 🚀 Executing: Snap Refresh ({}) (sudo snap refresh {})",
-            name, name
+            "[INFO] 🚀 Executing: Snap Refresh ({}) (sudo {} {})",
+            name,
+            snap_refresh_label(),
+            name
         ));
         let mut outcome = refresh_single_snap_into(name, logs);
 
@@ -631,7 +662,9 @@ fn pending_snap_refreshes() -> Option<Vec<String>> {
 /// Runs `sudo -n snap refresh <name>` and captures snapd's output.
 fn capture_sudo_snap_refresh(name: &str) -> std::io::Result<std::process::Output> {
     Command::new("sudo")
-        .args(["-n", "snap", "refresh", name])
+        .args(["-n"])
+        .args(privileged_args(WRAP_SNAP_REFRESH, &["snap", "refresh"]))
+        .arg(name)
         .output()
 }
 
@@ -863,10 +896,14 @@ fn update_vscode_into(dry_run: bool, logs: &mut Vec<String>, handle_flatpak: boo
 
     if is_installed_via_apt("code") {
         logs.push("[INFO] VS Code detected as apt package. Updating via apt...".to_string());
+        let update_args = privileged_args(
+            WRAP_APT_UPDATE,
+            &["apt", "-o", "DPkg::Lock::Timeout=600", "update"],
+        );
         let update_ok = run_cmd_optional(
             "Apt Update (for VS Code)",
             "sudo",
-            &["apt", "-o", "DPkg::Lock::Timeout=600", "update"],
+            &update_args,
             dry_run,
             logs,
         );
@@ -876,31 +913,19 @@ fn update_vscode_into(dry_run: bool, logs: &mut Vec<String>, handle_flatpak: boo
                     .to_string(),
             );
         }
-        return run_cmd_captured(
-            "VS Code Upgrade",
-            "sudo",
-            &[
-                "apt",
-                "-o",
-                "DPkg::Lock::Timeout=600",
-                "upgrade",
-                "-y",
-                "code",
-            ],
-            dry_run,
-            logs,
+        let mut upgrade_args = privileged_args(
+            WRAP_APT_UPGRADE,
+            &["apt", "-o", "DPkg::Lock::Timeout=600", "upgrade", "-y"],
         );
+        upgrade_args.push("code");
+        return run_cmd_captured("VS Code Upgrade", "sudo", &upgrade_args, dry_run, logs);
     }
 
     if which_command("snap") && is_installed_via_snap("code") {
         logs.push("[INFO] VS Code detected as snap package. Updating via snap...".to_string());
-        return run_cmd_captured(
-            "VS Code Snap Refresh",
-            "sudo",
-            &["snap", "refresh", "code"],
-            dry_run,
-            logs,
-        );
+        let mut snap_args = privileged_args(WRAP_SNAP_REFRESH, &["snap", "refresh"]);
+        snap_args.push("code");
+        return run_cmd_captured("VS Code Snap Refresh", "sudo", &snap_args, dry_run, logs);
     }
 
     if which_command("flatpak") && is_installed_via_flatpak("com.visualstudio.code") {
