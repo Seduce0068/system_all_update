@@ -8,12 +8,21 @@ use std::time::{Duration, Instant};
 
 static HAD_FAILURE: AtomicBool = AtomicBool::new(false);
 
+#[derive(Debug, Default, PartialEq, Eq)]
 struct Options {
     dry_run: bool,
     references_only: bool,
     system_only: bool,
     apps_only: bool,
     install_service: bool,
+}
+
+/// Outcome of parsing the command line. `--help` is reported instead of
+/// exiting so the parser itself stays a pure function.
+#[derive(Debug, PartialEq, Eq)]
+enum ParsedArgs {
+    Run(Options),
+    Help,
 }
 
 fn print_help() {
@@ -36,25 +45,27 @@ fn print_help() {
 }
 
 fn parse_args() -> Result<Options, String> {
-    let args: Vec<String> = env::args().collect();
-    let mut dry_run = false;
-    let mut references_only = false;
-    let mut system_only = false;
-    let mut apps_only = false;
-    let mut install_service = false;
+    let args: Vec<String> = env::args().skip(1).collect();
+    match parse_args_from(&args)? {
+        ParsedArgs::Run(options) => Ok(options),
+        ParsedArgs::Help => {
+            print_help();
+            std::process::exit(0);
+        }
+    }
+}
 
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--dry-run" => dry_run = true,
-            "--references-only" => references_only = true,
-            "--system-only" => system_only = true,
-            "--apps-only" => apps_only = true,
-            "--install-service" => install_service = true,
-            "--help" | "-h" => {
-                print_help();
-                std::process::exit(0);
-            }
+fn parse_args_from(args: &[String]) -> Result<ParsedArgs, String> {
+    let mut options = Options::default();
+
+    for arg in args {
+        match arg.as_str() {
+            "--dry-run" => options.dry_run = true,
+            "--references-only" => options.references_only = true,
+            "--system-only" => options.system_only = true,
+            "--apps-only" => options.apps_only = true,
+            "--install-service" => options.install_service = true,
+            "--help" | "-h" => return Ok(ParsedArgs::Help),
             other => {
                 return Err(format!(
                     "Unknown argument: {}. Use --help for usage.",
@@ -62,16 +73,9 @@ fn parse_args() -> Result<Options, String> {
                 ));
             }
         }
-        i += 1;
     }
 
-    Ok(Options {
-        dry_run,
-        references_only,
-        system_only,
-        apps_only,
-        install_service,
-    })
+    Ok(ParsedArgs::Run(options))
 }
 
 fn run_cmd(name: &str, program: &str, args: &[&str], dry_run: bool) -> bool {
@@ -624,6 +628,7 @@ fn update_snaps_into(dry_run: bool, logs: &mut Vec<String>) -> bool {
     failed.is_empty()
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum SnapRefreshOutcome {
     Refreshed,
     Deferred,
@@ -642,6 +647,12 @@ fn pending_snap_refreshes() -> Option<Vec<String>> {
     }
 
     let text = String::from_utf8_lossy(&output.stdout);
+    Some(parse_snap_refresh_list(&text))
+}
+
+/// Parses `snap refresh --list` output into snap names. Header and
+/// "nothing to do" lines are ignored; the first column is the snap name.
+fn parse_snap_refresh_list(text: &str) -> Vec<String> {
     let mut names = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -656,7 +667,7 @@ fn pending_snap_refreshes() -> Option<Vec<String>> {
             names.push(name.to_string());
         }
     }
-    Some(names)
+    names
 }
 
 /// Runs `sudo -n snap refresh <name>` and captures snapd's output.
@@ -734,6 +745,12 @@ fn refresh_single_snap_into(name: &str, logs: &mut Vec<String>) -> SnapRefreshOu
         return SnapRefreshOutcome::Refreshed;
     }
 
+    classify_snap_failure(&stdout, &stderr)
+}
+
+/// Distinguishes a snap blocked by a running application (retryable after the
+/// app is closed) from a real failure.
+fn classify_snap_failure(stdout: &str, stderr: &str) -> SnapRefreshOutcome {
     let combined = format!("{}{}", stdout, stderr).to_lowercase();
     if combined.contains("has running apps") || combined.contains("is in use") {
         SnapRefreshOutcome::Deferred
@@ -752,14 +769,20 @@ fn auto_close_snaps() -> Vec<String> {
     };
     let path = Path::new(&home).join(".config/system-all-update/auto-close-snaps");
     match fs::read_to_string(path) {
-        Ok(contents) => contents
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .map(str::to_string)
-            .collect(),
+        Ok(contents) => parse_auto_close_list(&contents),
         Err(_) => Vec::new(),
     }
+}
+
+/// Parses the auto-close allowlist: one snap name per line, blank lines and
+/// `#` comments ignored.
+fn parse_auto_close_list(contents: &str) -> Vec<String> {
+    contents
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_string)
+        .collect()
 }
 
 fn current_uid() -> Option<u32> {
@@ -1113,7 +1136,9 @@ WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibern
     }
 
     if dry_run {
-        println!("[DRY-RUN] Would install service files into /etc/systemd/system/ and enable them.");
+        println!(
+            "[DRY-RUN] Would install service files into /etc/systemd/system/ and enable them."
+        );
         let _ = fs::remove_dir_all(&temp_dir);
         return;
     }
@@ -1533,5 +1558,160 @@ fn main() {
     if HAD_FAILURE.load(Ordering::Relaxed) {
         eprintln!("[WARN] ⚠️  Some update tasks failed. See the log above.");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn run_options(list: &[&str]) -> Options {
+        match parse_args_from(&args(list)) {
+            Ok(ParsedArgs::Run(options)) => options,
+            other => panic!("expected Run, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_args_without_flags_uses_defaults() {
+        assert_eq!(run_options(&[]), Options::default());
+    }
+
+    #[test]
+    fn parse_args_sets_each_flag() {
+        assert!(run_options(&["--dry-run"]).dry_run);
+        assert!(run_options(&["--references-only"]).references_only);
+        assert!(run_options(&["--system-only"]).system_only);
+        assert!(run_options(&["--apps-only"]).apps_only);
+        assert!(run_options(&["--install-service"]).install_service);
+    }
+
+    #[test]
+    fn parse_args_combines_flags() {
+        let options = run_options(&["--dry-run", "--system-only", "--install-service"]);
+        assert!(options.dry_run);
+        assert!(options.system_only);
+        assert!(options.install_service);
+        assert!(!options.references_only);
+        assert!(!options.apps_only);
+    }
+
+    #[test]
+    fn parse_args_rejects_unknown_argument() {
+        let error = parse_args_from(&args(&["--bogus"])).unwrap_err();
+        assert!(error.contains("--bogus"), "error should name the argument");
+        assert!(error.contains("--help"), "error should point at --help");
+    }
+
+    #[test]
+    fn parse_args_stops_at_unknown_argument_before_help() {
+        assert!(parse_args_from(&args(&["--bogus", "--help"])).is_err());
+    }
+
+    #[test]
+    fn parse_args_recognizes_help() {
+        assert_eq!(parse_args_from(&args(&["--help"])), Ok(ParsedArgs::Help));
+        assert_eq!(parse_args_from(&args(&["-h"])), Ok(ParsedArgs::Help));
+        assert_eq!(
+            parse_args_from(&args(&["--dry-run", "--help", "--bogus"])),
+            Ok(ParsedArgs::Help)
+        );
+    }
+
+    #[test]
+    fn parse_snap_refresh_list_reads_first_column() {
+        let output = "Name  Version  Rev  Tracking  Publisher  Notes\n\
+                      bitwarden  1.0  10  latest/stable  publisher✓  -\n\
+                      firefox  128.0  4000  latest/stable  mozilla✓  -\n";
+        assert_eq!(
+            parse_snap_refresh_list(output),
+            vec!["bitwarden".to_string(), "firefox".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_snap_refresh_list_skips_empty_and_status_lines() {
+        assert!(parse_snap_refresh_list("").is_empty());
+        assert!(parse_snap_refresh_list("All snaps up to date.\n").is_empty());
+        assert!(parse_snap_refresh_list("No snaps are available.\n").is_empty());
+        assert!(parse_snap_refresh_list("  \n\t\n").is_empty());
+    }
+
+    #[test]
+    fn parse_auto_close_list_ignores_comments_and_blank_lines() {
+        let contents = "# comment\n  bitwarden  \n\nfirefox\n  # indented comment\ncode\n";
+        assert_eq!(
+            parse_auto_close_list(contents),
+            vec![
+                "bitwarden".to_string(),
+                "firefox".to_string(),
+                "code".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_auto_close_list_empty_input_is_empty() {
+        assert!(parse_auto_close_list("").is_empty());
+        assert!(parse_auto_close_list("\n# only comments\n").is_empty());
+    }
+
+    #[test]
+    fn classify_snap_failure_detects_running_apps() {
+        assert_eq!(
+            classify_snap_failure(
+                "",
+                "error: snap \"bitwarden\" has running apps (bitwarden)\n"
+            ),
+            SnapRefreshOutcome::Deferred
+        );
+        assert_eq!(
+            classify_snap_failure("snap \"code\" is in use by another process", ""),
+            SnapRefreshOutcome::Deferred
+        );
+        assert_eq!(
+            classify_snap_failure("", "error: cannot refresh: network is unreachable"),
+            SnapRefreshOutcome::Failed
+        );
+    }
+
+    #[cfg(unix)]
+    fn output_with_stderr(stderr: &str) -> std::process::Output {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn needs_authentication_detects_sudo_prompts() {
+        for message in [
+            "sudo: a password is required\n",
+            "sudo: no tty present and no askpass program specified\n",
+            "sudo: a terminal is required to read the password\n",
+            "Interactive authentication is required\n",
+        ] {
+            assert!(
+                needs_authentication(&output_with_stderr(message)),
+                "should detect: {}",
+                message.trim()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn needs_authentication_ignores_unrelated_errors() {
+        assert!(!needs_authentication(&output_with_stderr(
+            "error: cannot refresh \"code\": snap is not installed\n"
+        )));
+        assert!(!needs_authentication(&output_with_stderr("")));
     }
 }
